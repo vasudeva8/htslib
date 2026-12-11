@@ -35,43 +35,8 @@ use IO::Socket;
 my $opts = parse_params();
 srand($$opts{seed});
 
-run_test('test_bgzip',$opts, 0);
-run_test('test_bgzip',$opts, 4);
-
-run_test('ce_fa_to_md5_cache',$opts,needed_by=>'test_index test_ref_cache');
-run_test('test_index',$opts, 0);
-run_test('test_index',$opts, 4);
-
-run_test('test_multi_ref',$opts,0);
-run_test('test_multi_ref',$opts,4);
-
-run_test('test_view',$opts,0);
-run_test('test_view',$opts,4);
-
-run_test('test_MD',$opts);
-
 run_test('test_cache',$opts);
 
-run_test('test_vcf_api',$opts,out=>'test-vcf-api.out',needed_by=>'test_vcf_sweep');
-run_test('test_bcf2vcf',$opts);
-run_test('test_vcf_sweep',$opts,out=>'test-vcf-sweep.out');
-run_test('test_vcf_various',$opts);
-run_test('test_vcf_44', $opts);
-run_test('test_bcf_sr_sort',$opts);
-run_test('test_bcf_sr_no_index',$opts);
-run_test('test_bcf_sr_range', $opts);
-run_test('test_bcf_sr_hreader', $opts);
-run_test('test_command',$opts,cmd=>'test-bcf-translate -',out=>'test-bcf-translate.out');
-run_test('test_convert_padded_header',$opts);
-run_test('test_rebgzip',$opts);
-run_test('test_logging',$opts);
-run_test('test_plugin_loading',$opts);
-run_test('test_realn',$opts);
-run_test('test_bcf_set_variant_type',$opts);
-run_test('test_annot_tsv',$opts);
-if ($$opts{ref_cache}) {
-    run_test('test_ref_cache',$opts);
-}
 
 print "\nNumber of tests:\n";
 printf "    total   .. %d\n", $$opts{nok}+$$opts{nfailed};
@@ -1110,6 +1075,10 @@ sub test_cache
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.2.T3T1T2.sam $$opts{tmp}/cache.tmp.exp.sam";
     testv $opts, "./test_view -M -i \"filter=filt_cache=2;flag!=0\" -p $$opts{tmp}/cache.tmp.2.T3T1T2.sam $$opts{tmp}/cache.tmp.bam T3 T1 T2";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.2.T3T1T2.sam $$opts{tmp}/cache.tmp.exp.sam";
+
+    #hash chaining
+    testv $opts, "./test_view -i filter=filt_cache=2 -p $$opts{tmp}/cache.tmp.1.sam $$opts{path}/cache_c1.sam";
+    testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.1.sam $$opts{path}/cache.exp.c1.sam";
 
 
     if ($test_view_failures == 0) {

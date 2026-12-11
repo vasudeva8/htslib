@@ -4365,6 +4365,8 @@ int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *r)
                 } else {
                     if (ret == -1) {    //end
                         notify_end(c, e);
+                    } else {            //error
+                        return -2;
                     }
                 }
                 if (get_readcache_status(c) >= WNDFULL) { //end/window full/ready
@@ -4379,7 +4381,7 @@ int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *r)
                         ret = 0;
                 }
             } else  //return storage
-                ret_cache(c, e);
+                ret_cache(c, e, 0);
         }
     } while (pass_filter == 0);
 
