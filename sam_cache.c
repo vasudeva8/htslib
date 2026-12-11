@@ -37,6 +37,53 @@ FILE *cachelog = NULL;
 #endif //CACHE_DBG_LOG
 
 #define CHUNK 1024  //no of items in a cache allocation
+#define LIMIT CHUNK * 10000
+//joaat
+static khint32_t do_hash(khint32_t h, unsigned char *key, khint32_t len, int end) {
+    khint32_t i;
+
+    for (i = 0; i < len; ++i) {
+        h += key[i];
+        h += (h << 10);
+        h ^= (h >> 6);
+    }
+
+    if (end) {
+        h += (h << 3);
+        h ^= (h >> 11);
+        h += (h << 15);
+    }
+
+    return h;
+}
+
+int hash_pair(pair_exp p)
+{
+    khint32_t h = 0;
+    h = do_hash(0, &p.mpos, sizeof(p.mpos), 0);
+    h = do_hash(h, &p.mtid, sizeof(p.mtid), 0);
+    h = do_hash(h, &p.pos, sizeof(p.pos), 0);
+    h = do_hash(h, &p.tid, sizeof(p.tid), 0);
+    h = do_hash(h, p.qn, strlen(p.qn), 1);
+    //no using isize yet
+    return h;
+}
+
+int cmp_pair(pair_exp l, pair_exp r)
+{
+    if (l.pos != r.pos)
+        return 0;
+    else if (l.mpos != r.mpos)
+        return 0;
+    else if (l.tid != r.tid)
+        return 0;
+    else if (l.mtid != r.mtid)
+        return 0;
+    else if (strcmp(l.qn, r.qn))
+        return 0;
+    else
+        return 1;
+}
 
 /// @brief ensures depth buffer is big enough
 /// @param c pointer to read cache
@@ -140,10 +187,15 @@ int setup_readcache(hts_filter_t *f, int wndsz, int maxdpth)
         goto fail;
 
     if (first) {    //setup starting params
-        c->w_st = c->w_en = -1;
+        c->w_st = c->w_en = c->w_en_old = -1;
         c->tid = -2;
+        c->umap_st = 0;
         if (!c->selpair && !(c->selpair = kh_init(pair)))
             goto fail;
+
+        if (!c->hash_nsel && !(c->hash_nsel = kh_init(dischash)))
+            goto fail;
+
         //todo check the +1 allocations
         if (wndsz) {    //window size arg in use
             if (ensure_depthbuffer(c, wndsz+1))
@@ -199,20 +251,30 @@ void destroy_readcache(hts_filter_t *f)
 
     for (iter = kh_begin(c->selpair); iter != kh_end(c->selpair); ++iter) {
         if (kh_exist(c->selpair, iter)) {
+            const char *ky = kh_key(c->selpair, iter);
             kh_del(pair, c->selpair, iter);
+            free(ky);
+        }
+    }
+
+    for (iter = kh_begin(c->hash_nsel); iter != kh_end(c->hash_nsel); ++iter) {
+        if (kh_exist(c->hash_nsel, iter)) {
+            pair_exp ky = kh_key(c->hash_nsel, iter);
+            kh_del(dischash, c->hash_nsel, iter);
+            free(ky.qn);
         }
     }
 
     while (c->head) {   //clear remaining reads
         elem = c->head->next;
         LGlog(&c->head->log, "%s", "cleanup");
-        ret_cache(c, c->head);
+        ret_cache(c, c->head, 0);
         c->head = elem;
     }
     while (c->head_nsel) {  //clear non-selected reads
         elem = c->head_nsel->next;
         LGlog(&c->head_nsel->log, "%s", "cleanup");
-        ret_cache(c, c->head_nsel);
+        ret_cache(c, c->head_nsel, 0);
         c->head_nsel = elem;
     }
     //cleanup cache
@@ -228,7 +290,6 @@ void destroy_readcache(hts_filter_t *f)
     }
     free(c->cache.p);
     free(c->dpth);
-    free(c->inc);
     kh_destroy(pair, c->selpair);
     free(c);
     set_filter_cache(f, NULL);
@@ -272,6 +333,7 @@ cs get_readcache_status(rc_t *c) {
 /// @return -ve - error, 0 - success
 static int update_depth(rc_t *c, ce_t *e)
 {
+    //TODO may be add prfetch here? or on parent?
     int *dpth = NULL;
     uint32_t *cgr = bam_get_cigar(e->r), i, j;
     int clen, off;
@@ -283,22 +345,13 @@ static int update_depth(rc_t *c, ce_t *e)
         off = 0;
     }
     st = c->w_st; en = c->dp_en;
-    if (st > e->r->core.pos)
+    if (st > e->pos)
         goto fail;  //not sorted?
-    //inc buffer is an attempt to force compiler to use intrinsics
-    if (e->len > c->inc_sz) {   //grow increment buffer as required
-        int *inc = hts_realloc_p(c->inc, sizeof(int), e->len);
-        if (!inc) goto fail;
-        c->inc = inc;
-        c->inc_sz = e->len;
-        for(h = 0; h < c->inc_sz; ++h)
-            *(c->inc + h) = 1;
-    }
-    if (st < e->r->core.pos) {
-        off = e->r->core.pos - st;
+    if (st < e->pos) {
+        off = e->pos - st;
         len = off + e->len;
     } else {
-        off = st - e->r->core.pos;
+        off = st - e->pos;
         len = e->len - off;
         off *= -1;
     }
@@ -319,7 +372,7 @@ static int update_depth(rc_t *c, ce_t *e)
         clen = bam_cigar_oplen(cgr[i]);
         //inc buffer is an attempt to force compiler to use intrinsics
         for (j = 0; j < clen; ++j) {
-            dpth[off + len + j] += c->inc[j];
+            ++dpth[off + len + j];
         }
         len += clen;
     }
@@ -331,15 +384,27 @@ fail:
 /// @brief return the storage back to cache
 /// @param c read cache
 /// @param elem element/space in cache
-void ret_cache(rc_t *c, ce_t* elem)
+void ret_cache(rc_t *c, ce_t* elem, int force)
 {
-    if ((elem->r->core.flag & BAM_FPAIRED) && !(elem->r->core.flag & BAM_FUNMAP)) {
-        //paired and mate mapped, remove from expected pair
-        khiter_t it = kh_get(pair, c->selpair, bam_get_qname(elem->r));
-        if (it != kh_end(c->selpair) && kh_exist(c->selpair, it)) {
-            kh_del(pair, c->selpair, it);
-        }
+    if ((elem->flag & BAM_FPAIRED) && !(elem->flag & BAM_FUNMAP)) {
+        if (elem->mpos <= c->w_en_old || force) {    //not required for next windows either
+            //paired and mate mapped, remove from expected pair
+            LG("retcache %"PRIu64"\n", elem->ord);
+            khiter_t it = kh_get(pair, c->selpair, bam_get_qname(elem->r));
+            if (it != kh_end(c->selpair) && kh_exist(c->selpair, it)) {
+                const char *ky = kh_key(c->selpair, it);
+                kh_del(pair, c->selpair, it);
+                free(ky);
+                LG("remoed from selpair %"PRIu64"\n", elem->ord);
+            }
+        } //else let it continue until its pair is found?
     }
+#ifdef CACHE_DBG_LOG
+    if (elem->ord) {
+        LG("LG ret %"PRIu64" %s\n", elem->ord, elem->log.l?elem->log.s:"");
+    }
+    ks_clear(&elem->log);
+#endif //CACHE_DBG_LOG
     //add as head in cache
     elem->prev = NULL;
     elem->ord = 0;
@@ -348,9 +413,6 @@ void ret_cache(rc_t *c, ce_t* elem)
     c->cache.head->prev = elem;
     c->cache.head = elem;
     ++c->cache.f;
-#ifdef CACHE_DBG_LOG
-    ks_clear(&elem->log);
-#endif //CACHE_DBG_LOG
 }
 
 /// @brief get cache element / storage from preallocated cache
@@ -384,7 +446,7 @@ void notify_end(void *p, void *e)
     c->sts = END;   //end
     c->tid = -3;    //reset that it doesn't match to any/initial vals
     //real end of input, unlike iterator where it could be just end of a region
-    ret_cache(c, (ce_t*)e);
+    ret_cache(c, (ce_t*)e, 0);
 }
 
 /// @brief add a read to cache
@@ -395,73 +457,73 @@ void notify_end(void *p, void *e)
 int addto_readcache(rc_t *c, ce_t *e, cs *sts)
 {
     int unmap = 0;
-    if (!(e->r->core.flag & BAM_FUNMAP)) {
+
+    e->ord = ++(c->ord);
+    //copy relevant ones for perf.
+    e->flag = e->r->core.flag;
+    e->mpos = e->r->core.mpos;
+    e->mtid = e->r->core.mtid;
+    e->pos  = e->r->core.pos;
+    e->tid  = e->r->core.tid;
+    e->isize = e->r->core.isize;
+    if (!(e->flag & BAM_FUNMAP)) {
         if (c->w_st == -1) {
             //starting, use pos of 1st or one being added as start of window
-            c->w_st = c->head ? c->head->r->core.pos : e->r->core.pos;
+            c->w_st = c->head ? c->head->pos : e->pos;
+            c->w_en_old = -1;
             c->w_en = c->w_st + c->wndsz;   //end of wnd
             c->dp_en = c->w_st + c->dp_sz;  //end of depth buffer
         }
+        e->len = bam_cigar2rlen(e->r->core.n_cigar, bam_get_cigar(e->r));
     } else {
         unmap = 1;  //unmapped, add w/o depth check
+        if (!c->umap_st) {
+            c->umap_st = c->ord;
+        }
+        e->len = 0;
     }
-    e->ord = ++(c->ord);
-    e->len = bam_cigar2rlen(e->r->core.n_cigar, bam_get_cigar(e->r));
-    LG("+ %s %"PRIu64"\t\t%"PRIhts_pos" %"PRIhts_pos" %"PRIu64" %"PRIu64" %"PRIhts_pos"\n", bam_get_qname(e->r), e->ord, c->w_st, e->r->core.pos, e->len, e->r->core.pos + e->len, c->w_en);
+    LG("+ %s %"PRIu64"\t\t%"PRIhts_pos" %"PRIhts_pos" %"PRIhts_pos" %"PRIhts_pos" %"PRIhts_pos"\n", bam_get_qname(e->r), e->ord, c->w_st, e->pos, e->len, e->pos + e->len - 1, c->w_en);
     if (!c->head) {
         c->head = c->tail = e;
     } else {
-        ce_t *p = c->tail;
-        ce_t *tmpn = NULL;
         //add to the tail
         if (!unmap) {
-            if (p->r->core.tid == e->r->core.tid && p->r->core.pos > e->r->core.pos) {
+            if (c->tail->tid > e->tid
+            || (c->tail->tid == e->tid && c->tail->pos > e->pos)
+            || (c->tail->tid == -1)) {
                 hts_log_error("Unsorted data");
                 return -1;   //not sorted!
             }
         }
-        if (p) {    //useful if read is sorted based on len and being inserted
-            tmpn = p->next;
-            p->next = e;
-            e->prev = p;
-            e->next = tmpn;
-            if (tmpn)
-                tmpn->prev = e;
-            if (p == c->tail)
-                c->tail = e;
-        } else { //either last or 1st
-            if (c->head == c->tail && !c->tail) {   //none in list
-                c->tail = c->head = e;
-                e->prev = e->next = NULL;
-            } else {    //insert 1st
-                tmpn = c->head;
-                c->head = e;
-                e->prev = NULL;
-                e->next = tmpn;
-                if(tmpn)
-                    tmpn->prev = e;
-            }
-        }
+        c->tail->next = e;
+        e->prev = c->tail;
+        c->tail = e;
+        e->next = NULL;
     }
     //todo do we need a limit on max no of items that are cached? like the whole file is for same pos, probably cant be loaded!
-    if (c->tid == e->r->core.tid) {
-        if (c->w_en < e->r->core.pos) {  //post window, process and advance
+    if (c->tid == e->tid) {
+        if (c->w_en < e->pos) {  //post window, process and advance
             LG("wnd full\n");
             c->sts = WNDFULL;   //wnd full, go for processing
-        }
-        else
+        } else {
             c->sts = CACHING;   //caching
+            if (unmap && c->ord - c->umap_st > LIMIT) {
+                c->sts = WNDFULL;
+                c->umap_st = 0;
+                LG("wnd full - LIMIT\n");
+            }
+        }
     } else if (c->tid != -2) {
         LG("tid change\n");
-        c->sts = READY;         //ready for processing
-    }
-    else
+        c->sts = CACHED;        //ready for processing
+    } else {
         c->sts = CACHING;       //caching
+    }
 
-    c->tid = e->r->core.tid;
+    c->tid = e->tid;
     if (sts)
         *sts = c->sts;
-    LGlog(&e->log, "%s,%"PRIu64",added,%d,%d,%"PRIhts_pos",%"PRIhts_pos",%"PRIu64",%"PRIhts_pos",", bam_get_qname(e->r), e->ord,e->r->core.tid, e->r->core.flag,e->r->core.pos, e->r->core.mpos,e->len, e->len+e->r->core.pos);
+    LGlog(&e->log, "%s,%"PRIu64",added,%d,%d,%"PRIhts_pos",%"PRIhts_pos",%"PRIu64",%"PRIhts_pos",", bam_get_qname(e->r), e->ord,e->tid, e->flag,e->pos, e->mpos,e->len, e->len+e->pos);
     return 0;
 }
 
@@ -486,9 +548,9 @@ int getfrom_readcache(rc_t *c, bam1_t *b, hts_pos_t *end)
         ins = f->ord;
     if(sel < ins)
         p = e;
-    else
+    else {
         p = f;
-
+    }
     if (p && (c->sts == READY || c->sts == END)) {
         //send only upto start of wnd to maintain the order, except when it is end
         if (!bam_copy1(b, p->r))
@@ -497,11 +559,13 @@ int getfrom_readcache(rc_t *c, bam1_t *b, hts_pos_t *end)
             c->head_sel = p->next;
             if (!c->head_sel) {
                 c->tail_sel = NULL;
+                c->last_sel = NULL;
             }
         } else {        //remove from ins list
             c->head_ins = p->next;
             if (!c->head_ins) {
                 c->tail_ins = NULL;
+                c->last_ins = NULL;
             }
         }
         if (!c->head_sel && !c->head_ins && c->sts != END) {
@@ -512,8 +576,8 @@ int getfrom_readcache(rc_t *c, bam1_t *b, hts_pos_t *end)
         }
         LG("- %s %"PRIu64"\n", bam_get_qname(b), p->ord);
         LGlog(&p->log, "%s", ",retrieved");
-        if (end) *end = p->len + p->r->core.pos;
-        ret_cache(c, p); //return storage to cache
+        if (end) *end = p->len + p->pos;
+        ret_cache(c, p, 0); //return storage to cache
         return 1;
     }
     return 0;
@@ -521,25 +585,76 @@ int getfrom_readcache(rc_t *c, bam1_t *b, hts_pos_t *end)
 /// @brief find a read matching to given one from non-selected list
 /// @param c pointer to read cache
 /// @param e pointer to read for which pair need to be found
-/// @param ep pointer to previous one of the pair, to maintain list
+/// @param pp pointer to previous one of the pair, to maintain list
 /// @return NULL when not found and cache element pointer when found
-static inline ce_t* find_nsel(rc_t *c, ce_t *e, ce_t **ep)
+static inline ce_t* find_nsel(rc_t *c, ce_t *e, ce_t **pp)
 {
-    ce_t *s = c->head_nsel;
-    *ep = NULL;
+    /*ce_t *s = c->head_nsel;
+    *pp = NULL;
     while (s) {
         if (s->next)
             hts_prefetch(s->next);
         if (s->ord > e->ord)
             break;  //not found
-        if (s->r->core.pos == e->r->core.mpos &&
-            s->r->core.mpos == e->r->core.pos &&
-            s->r->core.tid == e->r->core.mtid &&
-            s->r->core.mtid == e->r->core.tid &&
+        if (s->pos == e->mpos &&
+            s->mpos == e->pos &&
+            s->tid == e->mtid &&
+            s->mtid == e->tid &&
             !strcmp(bam_get_qname(s->r), bam_get_qname(e->r)))
             return s;   //found
-        *ep = s;
+        *pp = s;
         s = s->next;
+    }*/
+    ce_t *s = NULL, *prev = NULL;
+    pair_exp ky;
+    *pp = NULL;
+
+    ky.mpos = e->pos;
+    ky.mtid = e->tid;
+    ky.pos = e->mpos;
+    ky.tid = e->mtid;
+    ky.qn = bam_get_qname(e->r);
+
+    LG("checking for pair of %lld %s\n", e->ord, e->r->data);
+    khiter_t it = kh_get(dischash, c->hash_nsel, ky);
+    if (it != kh_end(c->hash_nsel) && kh_exist(c->hash_nsel, it)) {
+        s = kh_val(c->hash_nsel, it);
+        while (s) {
+            LG("checking %lld...", s->ord);
+            if (s->pos == e->mpos &&
+                s->mpos == e->pos &&
+                s->tid == e->mtid &&
+                s->mtid == e->tid &&
+                s->isize == -1 * e->isize &&
+                !strcmp(bam_get_qname(s->r), ky.qn)) {
+                    LG("found pair as %lld %s\n", s->ord, s->r->data);
+                if (s->next) {  //remove from list and set rest in val.
+                    if (s->prev) {
+                        LG("updating chain...%lld->%lld", s->prev->ord, s->next->ord);
+                        s->prev->next = s->next;
+                        s->next->prev = s->prev;
+                    } else {
+                        LG("updating head %lld->", s->next->ord);
+                        kh_val(c->hash_nsel, it) = s->next;
+                        s->next->prev = NULL;
+                    }
+                    s->next = NULL;
+                } else {        //last one!
+                    if (s->prev) {
+                        LG("updating chain %lld->NULL", s->prev->ord);
+                        s->prev->next = NULL;
+                    } else {    //remove n delete key
+                        LG("removing n del %lld", s->ord);
+                        kh_del(dischash, c->hash_nsel, it);
+                        free(kh_key(c->hash_nsel, it).qn);
+                    }
+                }
+                LG("\n");
+                return s;
+            } else {
+                s = s->next;
+            }
+        }
     }
     return NULL;
 }
@@ -550,11 +665,11 @@ static inline ce_t* find_nsel(rc_t *c, ce_t *e, ce_t **ep)
 /// @param en next element
 /// @param sel 1 to move read to selected list 0 to move to nselected list
 /// @param ins 1 to move to insert list, relevant with sel = 1
-static inline void move_read(rc_t *c, ce_t *ep, ce_t *e, ce_t* en, int sel, int ins)
+static inline int move_read(rc_t *c, ce_t *ep, ce_t *e, ce_t* en, int sel, int ins)
 {
-    int paired = (e->r->core.flag & BAM_FPAIRED) &&
-        !(e->r->core.flag & BAM_FUNMAP) && !(e->r->core.flag & BAM_FMUNMAP) &&
-        (e->r->core.mtid != -1) && (e->r->core.mpos != -1);
+    int paired = (e->flag & BAM_FPAIRED) &&
+        !(e->flag & BAM_FUNMAP) && !(e->flag & BAM_FMUNMAP) &&
+        (e->mtid != -1) && (e->mpos != -1);
     if (!ins) {     //remove from cache
         if (en)
             en->prev = ep;
@@ -589,12 +704,19 @@ static inline void move_read(rc_t *c, ce_t *ep, ce_t *e, ce_t* en, int sel, int 
             s->next = e;
             e->next = NULL;
             e->prev = s;
-            if(ins)
+            if(ins) {
                 c->tail_ins = e;
-            else
+                c->last_ins = e;
+            } else {
                 c->tail_sel = e;
-            return;
+                c->last_sel = e;
+            }
+            return 0;
         }
+        //find proper place
+        s = ins?
+                (c->last_ins && e->pos == c->last_ins->pos && e->ord < c->last_ins->ord) ? c->last_ins : c->tail_ins :
+                (c->last_sel && e->pos == c->last_sel->pos && e->ord < c->last_sel->ord) ? c->last_sel : c->tail_sel;
         while (s) {
             if (s->ord < e->ord) {  //add in ascending order
                 break;
@@ -605,22 +727,24 @@ static inline void move_read(rc_t *c, ce_t *ep, ce_t *e, ce_t* en, int sel, int 
             if (ins) {
                 p = c->head_ins;
                 c->head_ins = e;
+                c->last_ins = e;
             }
             else {
                 p = c->head_sel;
                 c->head_sel = e;
+                c->last_sel = e;
             }
             e->prev = NULL;
             e->next = p;
             if(p)
                 p->prev = e;
             else {  //update tail
-                if (ins)
+                if (ins) {
                     c->tail_ins = e;
-                else
+                } else {
                     c->tail_sel = e;
+                }
             }
-            return;
         } else {
             p = s->next;
             s->next = e;
@@ -628,58 +752,93 @@ static inline void move_read(rc_t *c, ce_t *ep, ce_t *e, ce_t* en, int sel, int 
             e->next = p;
             if (p)
                 p->prev = e;
-            return;
+            if (ins) {
+                c->last_ins = e;
+            } else {
+                c->last_sel = e;
+            }
         }
-        return;
+        return 0;
     } else if (paired) {
-        //move to nsel if paired, otherwise discard and return cache
-        //add to non-selected list, for pair lookup
-        ce_t *s = c->tail_nsel, *p = NULL;
-        if (s && s->r->core.pos < e->r->core.pos &&
-            s->r->core.tid == e->r->core.tid) {   //shortcut
-            s->next = e;
-            e->next = NULL;
-            e->prev = s;
-            c->tail_nsel = e;
-            return;
-        }
-        //find pos and fit, in order of increasing pos, that it is easy to remove
-        while (s && (s->r->core.tid == e->r->core.tid)) {
-            if (s->r->core.pos < e->r->core.pos) {
-                break;
+        pair_exp ky;
+        khiter_t it;
+        int ret = 0;
+        ky.mpos = e->mpos;
+        ky.mtid = e->mtid;
+        ky.pos = e->pos;
+        ky.tid = e->tid;
+        if (!(ky.qn = strdup(bam_get_qname(e->r))))
+            return -1;
+        it = kh_put(dischash, c->hash_nsel, ky, &ret);
+        if (ret < 0) {      //failed
+            free(ky.qn);
+            return -1;
+        } else if (!ret) {  //exist, queue it
+            ce_t *v = kh_val(c->hash_nsel, it);
+            if (v) {
+                e->next = v;
+                v->prev = e;
+                e->prev = NULL;
+                LG("queueing %lld->%lld\n", e->ord, v->ord);
             }
-            s = s->prev;
+            kh_val(c->hash_nsel, it) = e;
+        } else {            //add
+            kh_val(c->hash_nsel, it) = e;
+            LG("queueing %lld\n", e->ord);
         }
-        if (!s) {   //add as head
-            p = c->head_nsel;
-            c->head_nsel = e;
-            e->prev = NULL;
-            e->next = p;
-            if(p)
-                p->prev = e;
-            if (!p)
-                c->tail_nsel = e;
-            return;
-        } else {
-            p = s->next;
-            s->next = e;
-            e->prev = s;
-            e->next = p;
-            if (p)
-                p->prev = e;
-            return;
-        }
-        return;
+        LG("added %s to hash; it %d ret %d\n", ky.qn, it, ret);
+        return 0;
     } else { //non selected, non paired reads, release them
         LGlog(&e->log, "%s", "npair,disc");
         if(ep)
             ep->next = en;
         if (en)
             en->prev = ep;
-        ret_cache(c, e);
-        return;
+        ret_cache(c, e, 0);
+        return 0;
     }
 }
+
+void cleanup_pairhash(rc_t *c, int clearall)
+{
+    khiter_t it;
+    pair_exp* p = NULL;
+    LG("cleanuppairhash all %d\n", clearall);
+    for (it = kh_begin(c->selpair); it != kh_end(c->selpair); ++it) {
+        if (kh_exist(c->selpair, it)) {
+            p = &kh_val(c->selpair, it);
+            if (p->mpos < c->w_en || clearall) {    //no need to keep anymore
+                const char *ky = kh_key(c->selpair, it);
+                kh_del(pair, c->selpair, it);
+                free(ky);
+                LG("retcache with pos %"PRIu64"\n", p->mpos);
+            }
+        }
+    }
+}
+
+void cleanup_nselhash(rc_t *c)
+{
+    khiter_t it;
+    pair_exp *ky = NULL;
+    ce_t *v = NULL, *vn = NULL;
+    LG("cleanupnselhash\n");
+    for (it = kh_begin(c->hash_nsel); it != kh_end(c->hash_nsel); ++it) {
+        if (kh_exist(c->hash_nsel, it)) {
+            ky = &kh_key(c->hash_nsel, it);
+            v = kh_val(c->hash_nsel, it);
+            while (v) {
+                vn = v->next;
+                ret_cache(c, v, 1);
+                v = vn;
+            }
+            LG("cleared %s in hash; it %d\n", ky->qn, ky);
+            free(ky->qn);
+            kh_del(pair, c->hash_nsel, it);
+        }
+    }
+}
+
 /// @brief reset cache status, for next tid/iterator...
 /// @param c pointer to read cache
 static inline void reset_depth(rc_t* c)
@@ -691,24 +850,26 @@ static inline void reset_depth(rc_t* c)
 
     ce_t *en = NULL;
     //clear all from previous tid
-    while (c->head && c->head->r->core.tid != c->tid) {
+    while (c->head && c->head->tid != c->tid) {
         en = c->head->next;
         LGlog(&c->head->log, "%s", "h-reset");
-        ret_cache(c, c->head);
+        ret_cache(c, c->head, 0);
         c->head = en;
     }
     if (!c->head) c->tail = NULL;
     else c->head->prev = NULL;
 
     //clear whole non selected ones
+    cleanup_nselhash(c);
     while (c->head_nsel) {
         en = c->head_nsel->next;
         LGlog(&c->head_nsel->log, "%s", "n-reset");
-        ret_cache(c, c->head_nsel);
+        ret_cache(c, c->head_nsel, 0);
         c->head_nsel = en;
     }
 
     c->tail_nsel = NULL;
+    cleanup_pairhash(c, 1);
 }
 /// @brief process the cached reads and find required ones
 /// @param c read cache
@@ -718,18 +879,19 @@ int process_readcache(rc_t *c)
     ce_t *e = NULL, *ep = NULL, *en = NULL;
     hts_pos_t pos, off;
     khiter_t pairitr;
+    char *name = NULL;
     if (!c->head)
         return 0;
 
-    hts_pos_t endpos = c->w_en < c->tail->r->core.pos ? c->tail->r->core.pos - 1 : c->w_en;
+    hts_pos_t endpos = c->w_en;
     hts_pos_t lastpos = 0;
 
     if(c->sts == END) {
         //fine tune endpos for last iteration, by looking for valid len which may not be the tail one!
         e = c->head;
-        lastpos = c->head->r->core.pos + c->head->len;
+        lastpos = c->head->pos + c->head->len;
         while (e) {
-            pos = e->r->core.pos + e->len;
+            pos = e->pos + e->len;
             if (lastpos < pos)
                 lastpos = pos;
             e = e->next;
@@ -737,55 +899,79 @@ int process_readcache(rc_t *c)
         if (endpos < lastpos) {
             endpos =  lastpos - 1;
         }
+    } else {
+        if (c->sts == WNDFULL) {
+            if (c->tid == c->tail->tid && c->tid != -1) {
+                if (c->tail->prev) {
+                    endpos = c->tail->prev->pos + c->tail->prev->len;
+                }
+            } //else unmapped
+        } else if (c->sts == CACHED) {  //tid change
+            if (c->tail->prev) {
+                endpos = c->tail->prev->pos + c->tail->prev->len;
+            }
+        }
     }
     pos = c->w_st;
     while (pos <= endpos) {
         if (!(e = c->head))
             break;
+        if (e->r->core.pos > pos && e->r->core.tid != c->tid) { //shortcut to nxt pos
+            pos = e->r->core.pos;
+        }
         ep = NULL;
         //discard any irrelevant ones
-        while (e && (e->r->core.pos <= pos) && ((c->tid != e->r->core.tid) || c->sts == WNDFULL)) {
+        while (e && (e->pos <= pos) && ((c->tid != e->tid) || c->sts == WNDFULL)) {
             en = e->next;
-            if (e->r->core.flag & BAM_FUNMAP) { //unmapped, nothing further to check
+            if (e->flag & BAM_FUNMAP) { //unmapped, nothing further to check
                 LGlog(&e->log, "%s%"PRIhts_pos, "sel-unmapped,", pos);
                 LG("* x %"PRIhts_pos" selunmapped\n", e->ord);
-                move_read(c, ep, e, en, 1, 0);
-            } else if (e->r->core.pos + e->len - 1 < pos) {
+                move_read(c, ep, e, en, 1, 0);  //ignore result as it never fails on selection
+            } else if (e->pos + e->len - 1 < pos) {
                 //not relevant for this pos or succeeding ones
                 //check whether pair is selected before discarding
                 pairitr = kh_get(pair, c->selpair, bam_get_qname(e->r));
                 if (pairitr != kh_end(c->selpair)) {
                     pair_exp *p = &kh_val(c->selpair, pairitr);
-                    if (p->mpos == e->r->core.pos &&
-                        p->mtid == e->r->core.tid &&
-                        p->pos == e->r->core.mpos &&
-                        p->tid == e->r->core.mtid) {   //pair already selected
+                    if (p->mpos == e->pos &&
+                        p->mtid == e->tid &&
+                        p->pos == e->mpos &&
+                        p->tid == e->mtid &&
+                        p->isize == -1 * e->isize) {   //pair already selected
+                        const char *ky = kh_key(c->selpair, pairitr);
                         kh_del(pair, c->selpair, pairitr);    //remove from expected pairs
+                        free(ky);
                         LGlog(&e->log, "%s%"PRIhts_pos, "sel as paired,", pos);
-                        move_read(c, ep, e, en, 1, 0);   //select
+                        move_read(c, ep, e, en, 1, 0);   //select, ignore result
                         LG("* x %"PRIhts_pos" selpaired\n", e->ord);
                         //no depth update!
                     } else {
                         LGlog(&e->log, "%s%"PRIhts_pos, "nsel,", pos);
-                        move_read(c, ep, e, en, 0, 0);   //move to unselected
+                        if (move_read(c, ep, e, en, 0, 0) < 0) {   //move to unselected
+                            LG("* x %"PRIhts_pos" nsel failed\n", e->ord);
+                            return -1;
+                        }
                         LG("* x %"PRIhts_pos" nsel\n", e->ord);
                     }
                 } else {
                     LGlog(&e->log, "%s%"PRIhts_pos",", "nsel,", pos);
                     LG("* x %"PRIhts_pos" nsel2\n", e->ord);
-                    move_read(c, ep, e, en, 0, 0);   //move to unselected
+                    if (move_read(c, ep, e, en, 0, 0) < 0) {   //move to unselected
+                        LG("* x %"PRIhts_pos" nsel2 failed\n", e->ord);
+                        return -1;
+                    }
                 }
             } else {
                 ep = e;
             }
             e = en;
         }
-        e = c->head;
-        ep = NULL;
+        //e = c->head;
+        //ep = NULL;
         off = pos - c->w_st;
-        if (c->head == c->tail && c->sts == WNDFULL) {
+        if (c->head == c->tail && (c->sts == WNDFULL || c->sts == CACHED)) {
             //lastone --> all from wnd are done and last one to be considered in nxt iteration
-            endpos = pos;
+            //endpos = pos;
             break;
         } else {
             if (c->dp_sz <= off) {
@@ -797,92 +983,104 @@ int process_readcache(rc_t *c)
                 c->dp_en += ln;
             }
         }
-        if (c->dpth[off] >= c->maxdpth) { //have enough depth
-            ++pos;
-            continue;
-        }
-        //find the last one covering the pos
-        while (e && (e->r->core.pos <= pos) && ((c->tid != e->r->core.tid) || c->sts == WNDFULL)) {
-            en = e->next;
-            if (e->r->core.flag & BAM_FUNMAP) {
-                LGlog(&e->log, "%s%"PRIhts_pos, "sel-unmapped,", pos);
-                LG("* x %"PRIhts_pos" selunmapped\n", e->ord);
-                move_read(c, ep, e, en, 1, 0);
-                e = en;
-                continue;
+        //select the last one covering the pos
+        en = e;
+        e = ep;
+        while (c->dpth[off] < c->maxdpth && e) { //have enough depth
+            ep = e->prev;
+            LG("* x %"PRIhts_pos" sel @ %"PRIhts_pos"\n", e->ord, pos);
+            LGlog(&e->log, "%s%"PRIhts_pos, "sel,", pos);
+            move_read(c, ep, e, en, 1, 0);  //ignore return
+            if (update_depth(c, e) < 0) {
+                goto fail;
             }
-            if (e->r->core.pos + e->len - 1 >= pos) {
-                ep = e;
-            }
-            e = en;
-        }
-        if (!ep) {  //nothing!
-            ++pos;
-            continue;
-        }
-        LG("* x %"PRIhts_pos" sel @ %"PRIhts_pos"\n", ep->ord, pos);
-        LGlog(&ep->log, "%s%"PRIhts_pos, "sel,", pos);
-        move_read(c, ep->prev, ep, ep->next, 1, 0);
-        if (update_depth(c, ep) < 0) {
-            goto fail;
-        }
-        //get/set for pair
-        if (ep->r->core.flag & BAM_FPAIRED && !(ep->r->core.flag & BAM_FMUNMAP)) {
-            if (ep->r->core.mpos >= pos) {  //upcoming mate, add to hash
-                int r = -1;
-                pairitr = kh_put(pair, c->selpair, bam_get_qname(ep->r), &r);
-                if (r == -1)
-                    goto fail;
-                pair_exp *p = &kh_val(c->selpair, pairitr);
-                p->pos = ep->r->core.pos; p->tid = ep->r->core.tid;
-                p->mpos = ep->r->core.mpos; p->mtid = ep->r->core.mtid;
-            } else {    //mate already passed, selected or not?
-                int sel = 0;
-                pairitr = kh_get(pair, c->selpair, bam_get_qname(ep->r));
-                if (pairitr != kh_end(c->selpair)) {
-                    pair_exp *p = &kh_val(c->selpair, pairitr);
-                    if (p->mpos == ep->r->core.pos &&
-                        p->mtid == ep->r->core.tid &&
-                        p->pos == ep->r->core.mpos &&
-                        p->tid == ep->r->core.mtid) {   //pair already selected
-                        sel = 1;
+            //get/set for pair
+            if (e->flag & BAM_FPAIRED && !(e->flag & BAM_FMUNMAP)) {
+                int sel = 0, search = 0, add = 0;
+                if (e->mpos > pos) {  //upcoming mate, add to hash
+                    add = 1;
+                    LG("%s added to selpair\n", bam_get_qname(e->r));
+                } else {                //started early or same pos, still under processing?
+                    pairitr = kh_get(pair, c->selpair, bam_get_qname(e->r));
+                    if (pairitr != kh_end(c->selpair)) {
+                        pair_exp *p = &kh_val(c->selpair, pairitr);
+                        if (p->mpos == e->pos &&
+                            p->mtid == e->tid &&
+                            p->pos == e->mpos &&
+                            p->tid == e->mtid &&
+                            p->isize == -1 * e->isize) {   //pair already selected
+                            sel = 1;
+                            LG("%s pair found from selpair\n", bam_get_qname(e->r));
+                        } else {
+                            LG("%s not matching in selpair\n", bam_get_qname(e->r));
+                            search = 1;
+                        }
+                    } else {    //pair not selected or still under processing
+                        search = 1;
                     }
                 }
-                if (!sel) { //find and select from unselected ones
+                if (search) {
                     ce_t *o = NULL, *op = NULL;
-                    if ((o = find_nsel(c, ep, &op))) {
-                        LGlog(&o->log, "%s%"PRIhts_pos",%"PRIhts_pos",", "sel from nsel as paired ", ep->ord, pos);
-                        move_read(c, op, o, o->next, 1, 1);   //select
+                    if ((o = find_nsel(c, e, &op))) {
+                        LGlog(&o->log, "%s%"PRIhts_pos",%"PRIhts_pos",", "sel from nsel as paired ", e->ord, pos);
+                        move_read(c, op, o, o->next, 1, 1);   //select, ignore return
                         //no depth update!
-                    } else {
-                        LG("searching for pair failed, %"PRIu64"\n", ep->ord);
+                    } else {//not found
+                        add = 1;    //still under processing?
+                        LG("no pair found in non selected, %"PRIu64"\n", e->ord);
                     }
                 }
-                if (pairitr != kh_end(c->selpair)) {    //remove from hash
-                    kh_del(pair, c->selpair, pairitr);  //remove from expected pairs
+                if (add) {
+                    int r = -1;
+                    if (!(name = strdup(bam_get_qname(e->r))))
+                        goto fail;
+                    pairitr = kh_put(pair, c->selpair, name, &r);
+                    if (r == -1)
+                        goto fail;
+                    pair_exp *p = &kh_val(c->selpair, pairitr);
+                    p->pos = e->pos; p->tid = e->tid;
+                    p->mpos = e->mpos; p->mtid = e->mtid; p->isize = e->isize;
+                    name = NULL;
+                }
+                if (sel && pairitr != kh_end(c->selpair)) {    //remove from hash
+                    const char *ky = kh_key(c->selpair, pairitr);
+                    kh_del(pair, c->selpair, pairitr);
+                    free(ky);
                 }
             }
+            e = ep;
+            if (e)
+                hts_prefetch(e->r);
         }
+        ++pos;
+        continue;
     }
-    assert((c->head && c->tail) || (c->sts != WNDFULL));
+    //assert((c->head && c->tail) || (c->sts != WNDFULL));
     //check for any pairs discarded due to sufficient depth and select
     LG("pos at lpexit %"PRIhts_pos", head %llu\n", pos, c->head?c->head->ord:0);
     e = c->head;
     ep = NULL;
-    if (c->head)
+    if (c->head && !(c->head == c->tail && (c->sts == WNDFULL || c->sts == CACHED)))
         --pos;  //out of loop --> ++pos
-    while (e && (e->r->core.pos <= pos) && ((c->tid != e->r->core.tid) || c->sts == WNDFULL)) {
+    while (e && (e->pos <= pos) && ((c->tid != e->tid) || c->sts == WNDFULL)) {
         en = e->next;
+        if (!(e->flag & BAM_FPAIRED) || e->flag & BAM_FMUNMAP) {    //no need to check for pair
+            ep = e;
+            e = en;
+            continue;
+        } //TODO check the overlapping ones get selected by this or not.
         pairitr = kh_get(pair, c->selpair, bam_get_qname(e->r));
         if (pairitr != kh_end(c->selpair)) {
             pair_exp *p = &kh_val(c->selpair, pairitr);
-            if (p->mpos == e->r->core.pos &&
-                p->mtid == e->r->core.tid &&
-                p->pos == e->r->core.mpos &&
-                p->tid == e->r->core.mtid) {   //pair already selected
+            if (p->mpos == e->pos &&
+                p->mtid == e->tid &&
+                p->pos == e->mpos &&
+                p->tid == e->mtid) {   //pair already selected
+                const char *ky = kh_key(c->selpair, pairitr);
                 kh_del(pair, c->selpair, pairitr);    //remove from expected pairs
+                free(ky);
                 LGlog(&e->log, "%s%"PRIhts_pos, "sel as pair on wnd move,", pos);
-                move_read(c, ep, e, en, 1, 0);   //select
+                move_read(c, ep, e, en, 1, 0);   //select, ignore return
                 //no depth update!
             } else {
                 ep = e;
@@ -896,7 +1094,7 @@ int process_readcache(rc_t *c)
         reset_depth(c);
     } else {    //update window
         en = NULL;
-        hts_pos_t adj = c->tail ? c->tail->r->core.pos - c->w_en : 0; //last one, out of window - current end
+        hts_pos_t adj = c->tail ? c->tail->pos - c->w_en : 0; //last one, out of window - current end todo ajdust w_en with a -1 to ahve wnd like [] instaed of [) and see how adj needs update
         hts_pos_t new_st = c->w_st + adj;
         hts_pos_t bkp_st = c->w_st;
         uint64_t last = c->tail_sel ? c->tail_sel->ord : 0;
@@ -904,13 +1102,14 @@ int process_readcache(rc_t *c)
         if (lasti > last)
             last = lasti;
         int rem = 0;
+        cleanup_nselhash(c);
         if (c->head_nsel) {
-            while ( c->head_nsel->r->core.pos + c->head_nsel->len - 1 < new_st || c->head_nsel->ord < last) {
+            while ( c->head_nsel->pos + c->head_nsel->len - 1 < new_st || c->head_nsel->ord < last) {
                 rem = 1;
                 en = c->head_nsel->next;
                 LG("* nsel discarded %s %"PRIu64"\n", bam_get_qname(c->head_nsel->r), c->head_nsel->ord);
                 LGlog(&c->head_nsel->log,"%s","nsel-disc");
-                ret_cache(c, c->head_nsel);
+                ret_cache(c, c->head_nsel, 0);
                 if(!(c->head_nsel = en)) {
                     c->tail_nsel = NULL;
                     break;
@@ -919,13 +1118,14 @@ int process_readcache(rc_t *c)
                 }
             }
         }
+        //TODO: note: is the pos check redundant? more on ordinal check; on new tid, head is there and new_st is not relevant
         if (c->head) {//////
-            while ( c->head->r->core.pos + c->head->len - 1 < new_st || c->head->ord < last) {
+            while ( c->head->pos + c->head->len - 1 < new_st || c->head->ord < last) {
                 rem = 1;
                 en = c->head->next;
                 LG("* discarded %s %"PRIu64" last %"PRIu64" new_st %"PRIhts_pos"\n", bam_get_qname(c->head->r), c->head->ord, last, new_st);
                 LGlog(&c->head->log,"%s,%"PRIhts_pos",%s", "wndchange", pos,"disc");
-                ret_cache(c, c->head);
+                ret_cache(c, c->head, 0);
                 if(!(c->head = en)) {
                     c->tail = NULL;
                     break;
@@ -938,9 +1138,11 @@ int process_readcache(rc_t *c)
           LG("* wnd full, removed items from head_nsel\n");
         }
         else {
-           LG("* wnd full, 0 removed items from head_nsel, [%"PRIhts_pos"-%"PRIhts_pos"] %"PRIhts_pos"\n", c->w_st, c->w_en, c->head_nsel?c->head_nsel->r->core.pos : 0);
+           LG("* wnd full, 0 removed items from head_nsel, [%"PRIhts_pos"-%"PRIhts_pos"] %"PRIhts_pos"\n", c->w_st, c->w_en, c->head_nsel?c->head_nsel->pos : 0);
         }
-        c->w_st = c->head ? c->head->r->core.pos : new_st;    //move wnd
+        cleanup_pairhash(c, 0);
+        c->w_st = c->head ? c->head->pos : new_st;    //move wnd
+        c->w_en_old = c->w_en;
         c->w_en = c->w_st + c->wndsz;
         adj = c->w_st - bkp_st;
         if (adj >= c->dp_sz) {
@@ -953,11 +1155,14 @@ int process_readcache(rc_t *c)
             memset(c->dpth + c->dp_sz - adj, 0, adj * sizeof(int));
             c->dp_en += adj;
         }
-        c->sts = READY;    //reset full status n get already processed
     }
+    c->sts = READY;    //reset full status n get already processed
+    LG("x new wnd: %"PRIhts_pos" - %"PRIhts_pos" dp_en %"PRIhts_pos", dsz %d, sts %d\n", c->w_st, c->w_en, c->dp_en, c->dp_sz, c->sts);
 
     return 0;
 fail:
+    if (name)
+        free(name);
     return -1;
 }
 /// @brief retrieves bam pointer from cache storage
@@ -1029,7 +1234,7 @@ void notify_end_iter(void *p, void *e)
     rc_t *c = (rc_t*)p;
     c->sts = END;   //end
     c->tid = -2;    //reset as in start
-    ret_cache(c, (ce_t*)e);
+    ret_cache(c, (ce_t*)e, 0);
 }
 /// @brief wrapper to add read to cache
 /// @param c cache
@@ -1054,5 +1259,5 @@ void reset_readcache_iter(rc_t *c)
     reset_depth(c);
     c->sts = NOTREADY;
     c->tid = -2;
-    c->w_st = c->w_en = -1;
+    c->w_st = c->w_en = c->w_en_old = -1;
 }

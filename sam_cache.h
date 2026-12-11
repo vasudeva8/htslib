@@ -35,10 +35,19 @@ typedef struct ce_t {//cache element
     uint64_t ord;   //ordinal
     bam1_t *r;
     struct ce_t *next, *prev;
-    hts_pos_t len;
+    hts_pos_t len;  //ref impact len
+
+    hts_pos_t pos;
+    hts_pos_t mpos;
+    hts_pos_t isize;
+    int32_t tid;
+    int32_t mtid;
+    uint16_t flag;
+
 #ifdef CACHE_DBG_LOG
     kstring_t log;
 #endif //CACHE_DBG_LOG
+
 } ce_t;
 
 typedef struct cache_t {//cache
@@ -49,33 +58,41 @@ typedef struct cache_t {//cache
 
 typedef struct pair_exp {
     int mtid, tid;
-    hts_pos_t mpos, pos;
+    hts_pos_t mpos, pos, isize;
+    char *qn;   //TODO check names are good enough or not
 } pair_exp;
 KHASH_MAP_INIT_STR(pair, pair_exp)
 
+int hash_pair(pair_exp p);
+int cmp_pair(pair_exp l, pair_exp r);
+KHASH_INIT(dischash, pair_exp, ce_t*, 1, hash_pair, cmp_pair)
+
+//TODO compare wit dpth impl where unmap limit processing was added
+
 /// cache status
-typedef enum cs {NOTREADY = 0, CACHING, WNDFULL, READY, END} cs;
+typedef enum cs {NOTREADY = 0, CACHING, CACHED, WNDFULL, READY, END} cs;
 
 typedef struct rc_t {//read cache
     cache_t cache;  //cache of mem space
     ce_t *head, *tail;  //alignments
-    ce_t *head_sel, *tail_sel;  //selected alignments
+    ce_t *head_sel, *tail_sel, *last_sel;  //selected alignments
     ce_t *head_nsel, *tail_nsel;  //non-selected alignments
-    ce_t *head_ins, *tail_ins;  //inserted alignments
+    ce_t *head_ins, *tail_ins, *last_ins;  //inserted alignments
     uint64_t ord;   //last ordinal
+    uint64_t umap_st;
     cs sts;
     int wndsz, maxdpth, itr;    //size of cache window, depth limit, thr' iterator or not
-    hts_pos_t w_st, w_en, dp_en, inc_sz;    //wnd start, end, dpth buffer end, size of inc. buffer
+    hts_pos_t w_st, w_en, dp_en, w_en_old;    //wnd start, end, dpth buffer end
     khash_t(pair) *selpair;     //hash holding name of selected reads for pair selection
+    khash_t(dischash) *hash_nsel;
     int dp_sz, tid;
-    int *inc;   //buffer holding inc val (1), attempt to force intrinsics
     int *dpth;  //depth buffer
 } rc_t;
 
 int setup_readcache(struct hts_filter_t *f, int wndsz, int maxdpth);
 void destroy_readcache(struct hts_filter_t *f);
 // return an element to cache
-void ret_cache(rc_t *c, ce_t* elem);
+void ret_cache(rc_t *c, ce_t* elem, int force);
 // get a cached storage from cache
 ce_t* get_cache(htsFile *fp);
 //notify end of read

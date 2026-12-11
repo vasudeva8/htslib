@@ -1805,9 +1805,7 @@ hts_itr_t *sam_itr_regarray(const hts_idx_t *idx, sam_hdr_t *hdr, char **regarra
         itr = hts_itr_regions(idx, r_list, r_count, bam_name2id_wrapper, hdr,
                    hts_itr_multi_bam, sam_readrec, bgzf_pseek, bgzf_ptell);
     }
-
-    if (!itr)
-        hts_reglist_free(r_list, r_count);
+    hts_itr_usecache(itr);
 
     return itr;
 }
@@ -4380,9 +4378,11 @@ int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *r)
                 } else {
                     if (ret == -1) {    //end
                         notify_end(c, e);
+                    } else {            //error
+                        return -2;
                     }
                 }
-                if (get_readcache_status(c) >= WNDFULL) { //end/window full/ready
+                if (get_readcache_status(c) >= CACHED) { //end/window full/ready
                     if (process_readcache(c) < 0)
                         return -4;
 
@@ -4394,7 +4394,7 @@ int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *r)
                         ret = 0;
                 }
             } else  //return storage
-                ret_cache(c, e);
+                ret_cache(c, e, 0);
         }
     } while (pass_filter == 0);
 

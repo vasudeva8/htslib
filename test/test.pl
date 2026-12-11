@@ -49,7 +49,6 @@ run_test('test_view',$opts,0);
 run_test('test_view',$opts,4);
 
 run_test('test_MD',$opts);
-
 run_test('test_cache',$opts);
 
 run_test('test_vcf_api',$opts,out=>'test-vcf-api.out',needed_by=>'test_vcf_sweep');
@@ -1116,6 +1115,13 @@ sub test_cache
     testv $opts, "./test_view -M -i \"filter=filt_cache=2;flag!=0\" -p $$opts{tmp}/cache.tmp.2.T3T1T2.sam $$opts{tmp}/cache.tmp.bam T3 T1 T2";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.2.T3T1T2.sam $$opts{tmp}/cache.tmp.exp.sam";
 
+    #hash chaining
+    testv $opts, "./test_view -i filter=filt_cache=2 -p $$opts{tmp}/cache.tmp.1.sam $$opts{path}/cache_c1.sam";
+    testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.1.sam $$opts{path}/cache.exp.c1.sam";
+
+    #intersection
+    testv $opts, "./test_view -i filter=filt_cache=1 -p $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.sam";
+    testv $opts, "./compare_sam.pl $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.exp.1.sam";
 
     if ($test_view_failures == 0) {
         passed($opts, "cache tests");

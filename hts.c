@@ -4514,7 +4514,7 @@ int hts_itr_next(BGZF *fp, hts_itr_t *iter, void *s, void *data)
                     return ret;
                 } else {    //non interested data?
                     if (c)
-                        ret_cache(c,e);
+                        ret_cache(c,e, 0);
                 }
             } else {
                 if (c && ret == -1) { //eof
@@ -4864,7 +4864,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                                                     compare_regions);
                 if (!found_reg) {
                     if (c) {
-                        ret_cache(c,e);
+                        ret_cache(c,e, 0);
                     }
                     continue;
                 }
@@ -4908,10 +4908,10 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
             }
             if (c) {    //cache in use
                 if (used) {
-                    if(sts >= WNDFULL)   //ready/wnd full/end
+                    if(sts >= CACHED)   //cached/ready/wnd full/end
                         break;
                 } else {    //unused, return to cache
-                    ret_cache(c,e);
+                    ret_cache(c,e, 0);
                 }
             }
         }
