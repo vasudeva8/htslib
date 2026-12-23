@@ -1318,7 +1318,7 @@ HTSLIB_EXPORT
 hts_itr_t *hts_itr_querys(const hts_idx_t *idx, const char *reg, hts_name2id_f getid, void *hdr, hts_itr_query_func *itr_query, hts_readrec_func *readrec);
 
 /// use caching when available, invoked only for sequence data to differentiate between sequence and variant/tabix usage
-static inline hts_itr_t* hts_itr_usecache(hts_itr_t *itr) { if (itr) itr->usecache = 1; return itr; }
+static inline hts_itr_t* hts_itr_usecache(hts_itr_t *itr, int enable) { if (itr) itr->usecache = enable ? 1 : 0; return itr; }
 
 /// Return the next record from an iterator
 /** @param fp      Input file handle

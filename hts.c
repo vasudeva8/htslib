@@ -4445,7 +4445,7 @@ int hts_itr_next(BGZF *fp, hts_itr_t *iter, void *s, void *data)
             if (!(e = get_cache_iter(data))) //get cached storage
                 return -3;
             r = get_readbuffer_iter(e);  //get bam pointer from retrived storage
-            sts = 0;
+            sts = NOTREADY;
         }
         if (iter->read_rest) {
             ret = iter->readrec(fp, data, r, &tid, &beg, &end);
@@ -4467,7 +4467,7 @@ int hts_itr_next(BGZF *fp, hts_itr_t *iter, void *s, void *data)
                 if (addto_readcache_iter(c, e, &sts)) {
                     return -3;
                 }
-                if (sts >= 2)   //ready/wnd full/end
+                if (sts >= CACHED)   //ready/wnd full/end
                     break;
                 continue;
             }
@@ -4504,7 +4504,7 @@ int hts_itr_next(BGZF *fp, hts_itr_t *iter, void *s, void *data)
                         if (addto_readcache_iter(c, e, &sts)) {
                             return -3;
                         }
-                        if (sts >= 2)   //ready/wnd full/end
+                        if (sts >= CACHED)   //ready/wnd full/end
                             break;
                         continue;
                     }
@@ -4579,7 +4579,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                 if (!(e = get_cache_iter(fd)))   //get cached storage
                     return -3;
                 r = get_readbuffer_iter(e);  //get bam pointer from retrived storage
-                sts = 0;
+                sts = NOTREADY;
             }
             ret = iter->readrec(fp, fd, r, &tid, &beg, &end);
             if (ret < 0) {
@@ -4597,7 +4597,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                 if (addto_readcache_iter(c, e, &sts)) {
                     return -3;
                 }
-                if (sts >= 2)   //ready/wnd full/end
+                if (sts >= CACHED)   //ready/wnd full/end
                     break;
                 continue;
             }
@@ -4621,7 +4621,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                     return -3;
                 r = get_readbuffer_iter(e);  //get bam pointer from retrived storage
                 used = 0;
-                sts = 0;
+                sts = NOTREADY;
             }
             if (next_range
                 || iter->curr_off == 0
@@ -4711,7 +4711,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                                 if (addto_readcache_iter(c, e, &sts)) {
                                     return -3;
                                 }
-                                if (sts >= 2)   //ready/wnd full/end
+                                if (sts >= CACHED)   //ready/wnd full/end
                                     break;
                                 continue;
                             }
@@ -4882,7 +4882,7 @@ int hts_itr_multi_next(htsFile *fd, hts_itr_t *iter, void *s)
                     iter->reg_list[cr].intervals[i].end > beg) {
                     if (c) {    //add read to cache
                         used = 1;
-                        sts = 0;
+                        sts = NOTREADY;
                         if (addto_readcache_iter(c, e, &sts)) {
                             return -3;
                         }

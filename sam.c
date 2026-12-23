@@ -1761,11 +1761,11 @@ hts_itr_t *sam_itr_queryi(const hts_idx_t *idx, int tid, hts_pos_t beg, hts_pos_
 {
     const hts_cram_idx_t *cidx = (const hts_cram_idx_t *) idx;
     if (idx == NULL)
-        return hts_itr_usecache(hts_itr_query(NULL, tid, beg, end, sam_readrec_rest));
+        return hts_itr_usecache(hts_itr_query(NULL, tid, beg, end, sam_readrec_rest), 1);
     else if (cidx->fmt == HTS_FMT_CRAI)
-        return hts_itr_usecache(cram_itr_query(idx, tid, beg, end, sam_readrec));
+        return hts_itr_usecache(cram_itr_query(idx, tid, beg, end, sam_readrec), 1);
     else
-        return hts_itr_usecache(hts_itr_query(idx, tid, beg, end, sam_readrec));
+        return hts_itr_usecache(hts_itr_query(idx, tid, beg, end, sam_readrec), 1);
 }
 
 static int cram_name2id(void *fdv, const char *ref)
@@ -1779,7 +1779,7 @@ hts_itr_t *sam_itr_querys(const hts_idx_t *idx, sam_hdr_t *hdr, const char *regi
     const hts_cram_idx_t *cidx = (const hts_cram_idx_t *) idx;
     return hts_itr_usecache(hts_itr_querys(idx, region, bam_name2id_wrapper, hdr,
                           cidx->fmt == HTS_FMT_CRAI ? cram_itr_query : hts_itr_query,
-                          sam_readrec));
+                          sam_readrec), 1);
 }
 
 hts_itr_t *sam_itr_regarray(const hts_idx_t *idx, sam_hdr_t *hdr, char **regarray, unsigned int regcount)
@@ -1805,7 +1805,7 @@ hts_itr_t *sam_itr_regarray(const hts_idx_t *idx, sam_hdr_t *hdr, char **regarra
         itr = hts_itr_regions(idx, r_list, r_count, bam_name2id_wrapper, hdr,
                    hts_itr_multi_bam, sam_readrec, bgzf_pseek, bgzf_ptell);
     }
-    hts_itr_usecache(itr);
+    hts_itr_usecache(itr, 1);
 
     return itr;
 }
@@ -1819,10 +1819,10 @@ hts_itr_t *sam_itr_regions(const hts_idx_t *idx, sam_hdr_t *hdr, hts_reglist_t *
 
     if (cidx->fmt == HTS_FMT_CRAI)
         return hts_itr_usecache(hts_itr_regions(idx, reglist, regcount, cram_name2id, cidx->cram,
-                   hts_itr_multi_cram, cram_readrec, cram_pseek, cram_ptell));
+                   hts_itr_multi_cram, cram_readrec, cram_pseek, cram_ptell), 1);
     else
         return hts_itr_usecache(hts_itr_regions(idx, reglist, regcount, bam_name2id_wrapper, hdr,
-                   hts_itr_multi_bam, sam_readrec, bgzf_pseek, bgzf_ptell));
+                   hts_itr_multi_bam, sam_readrec, bgzf_pseek, bgzf_ptell), 1);
 }
 
 /**********************
@@ -4373,18 +4373,22 @@ int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *r)
                 pass_filter = 0;
                 if (ret >= 0) { //successfull read
                     if (addto_readcache(c, e, NULL)) {
+                        ret_cache(c, e, 0);
                         return -4;
                     }
                 } else {
                     if (ret == -1) {    //end
                         notify_end(c, e);
                     } else {            //error
+                        ret_cache(c, e, 0);
                         return -2;
                     }
                 }
                 if (get_readcache_status(c) >= CACHED) { //end/window full/ready
-                    if (process_readcache(c) < 0)
+                    if (process_readcache(c) < 0) {
+                        ret_cache(c, e, 0);
                         return -4;
+                    }
 
                     pass_filter = getfrom_readcache(c, r, NULL);
                     if (-1 == ret && !pass_filter) {

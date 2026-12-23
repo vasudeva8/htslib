@@ -46,7 +46,7 @@ DEALINGS IN THE SOFTWARE.  */
 
 //declarations to setup readcache
 typedef struct rc_t rc_t;
-extern rc_t *setup_readcache(hts_filter_t *f, int wndsz, int depth);
+extern int setup_readcache(hts_filter_t *f, int wndsz, int depth);
 extern void destroy_readcache(hts_filter_t *f);
 
 // Maximum recursion depth
@@ -983,6 +983,8 @@ hts_filter_t *hts_filter_init(const char *str) {
 
     // Oversize to permit faster comparisons with memcmp over strcmp
     if (!(f->str = hts_malloc_ps(sizeof(*f->str), len, 100))) {
+        if (f->cache)
+            destroy_readcache(f);
         free(f);
         return NULL;
     }

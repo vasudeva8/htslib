@@ -1066,10 +1066,11 @@ sub test_cache
     testv $opts, "./test_view -p $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
 
+    #filter expression alone
     testv $opts, "./test_view -i filter=flag!=0 -p $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
 
-    #no impact with window size alone
+    #depth filtering alone
     testv $opts, "./test_view -i filter=filt_cache=5 -p $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
     testv $opts, "./test_view -i \"filter=filt_cache=5;\" -p $$opts{tmp}/cache.tmp.10.sam $$opts{path}/cache.sam";
@@ -1122,6 +1123,16 @@ sub test_cache
     #intersection
     testv $opts, "./test_view -i filter=filt_cache=1 -p $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.sam";
     testv $opts, "./compare_sam.pl $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.exp.1.sam";
+
+    #cram TODO
+    #testv $opts, "./test_view -o embed_ref=2 -C -p $$opts{tmp}/cache.tmp.cram  -x $$opts{tmp}/cache.tmp.cram.crai $$opts{path}/cache_c1.sam";
+
+    #testv $opts, "./test_view -i filter=filt_cache=1 -p $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.sam";
+    #testv $opts, "./compare_sam.pl $$opts{tmp}/cache2.tmp.1.sam $$opts{path}/cache2.exp.1.sam";
+
+    #cmd("rm /tmp/op");
+    #testv $opts, "./test_view -i filter=filt_cache=2 -p $$opts{tmp}/cache.tmp.1.sam $$opts{tmp}/cache.tmp.cram T1";
+    #testv $opts, "./compare_sam.pl $$opts{tmp}/cache.tmp.1.sam $$opts{path}/cache.exp.c1.sam";
 
     if ($test_view_failures == 0) {
         passed($opts, "cache tests");

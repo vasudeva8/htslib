@@ -59,6 +59,7 @@ typedef struct cache_t {//cache
 typedef struct pair_exp {
     int mtid, tid;
     hts_pos_t mpos, pos, isize;
+    uint16_t flag; //TODO use for hashing
     char *qn;   //TODO check names are good enough or not
 } pair_exp;
 KHASH_MAP_INIT_STR(pair, pair_exp)
@@ -76,7 +77,7 @@ typedef struct rc_t {//read cache
     cache_t cache;  //cache of mem space
     ce_t *head, *tail;  //alignments
     ce_t *head_sel, *tail_sel, *last_sel;  //selected alignments
-    ce_t *head_nsel, *tail_nsel;  //non-selected alignments
+    //ce_t *head_nsel, *tail_nsel;  //non-selected alignments
     ce_t *head_ins, *tail_ins, *last_ins;  //inserted alignments
     uint64_t ord;   //last ordinal
     uint64_t umap_st;
